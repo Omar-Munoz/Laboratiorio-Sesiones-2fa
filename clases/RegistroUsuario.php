@@ -6,92 +6,133 @@ use Sonata\GoogleAuthenticator\GoogleAuthenticator;
 use Sonata\GoogleAuthenticator\GoogleQrUrl;
 
 class RegistroUsuario {
-    private $id;
+    private $pdo;
+    private $tabla = "usuarios";
     private $Nombre;
     private $Apellido;
     private $Usuario;
     private $Correo;
-    private $contrasena;
-    private $hashGenerado;
-    private $secret_2fa;
-    private $pdo;
-    private $tabla;
+    private $Contrasena;
+    private $HashGenerado;
+    private $Secret2FA;
     private $FechaSistema;
 
-    public function __construct($datos, $pdo, &$arrMensaje) {
+    public function __construct($pdo) {
         $this->pdo = $pdo;
-        $this->tabla = "usuarios";
         $this->FechaSistema = date("Y-m-d H:i:s");
-
-        // --- Sanitización y validación de datos ---
-        if (isset($datos["nombre"]))
-            $this->Nombre = SanitizarEntrada::CadTitulo($datos["nombre"]);
-        else $arrMensaje[] = "No trajo datos la Columna Nombre";
-
-        if (isset($datos["apellido"]))
-            $this->Apellido = SanitizarEntrada::CadTitulo($datos["apellido"]);
-        else $arrMensaje[] = "No trajo datos la Columna Apellido";
-
-
-        if (isset($datos["email"]))
-            $this->Correo = SanitizarEntrada::limpiarEspacios($datos["email"]);
-        else $arrMensaje[] = "No trajo datos la Columna email";
-
-        // Usuario = correo electrónico
-        $this->Usuario = $this->Correo;
-
-        if (isset($datos["clave"]))
-            $this->contrasena = SanitizarEntrada::limpiarEspacios($datos["clave"]);
-        else $arrMensaje[] = "No trajo datos la Columna clave";
-
-        // Generar hash seguro
-        // Opciones recomendadas (puedes ajustar el cost según tu servidor)
-$options = ['cost' => 13];
-
-// $this->contrasena ya proviene de SanitizarEntrada::limpiarEspacios($_POST['clave'])
-$this->hashGenerado = password_hash($this->contrasena, PASSWORD_BCRYPT, $options);
-
-
-        // Generar secret 2FA
-        $g = new GoogleAuthenticator();
-        $this->secret_2fa = $g->generateSecret();
     }
 
-    public function registrarUsuario(&$arrMensaje) {
+    // --- MÉTODO PRINCIPAL ---
+    public function procesarRegistro($datos, &$arrMensaje) {
+        // Validar y sanitizar entradas
+        if (!$this->validarDatos($datos, $arrMensaje)) {
+            return false;
+        }
+
+        // Validar correo duplicado
+        if ($this->existeCorreo($this->Correo)) {
+            $arrMensaje['error'] = "El correo ya está registrado.";
+            return false;
+        }
+
+        // Generar hash y secret 2FA
+        $this->generarHash();
+        $this->generarSecret2FA();
+
+        // Registrar en base de datos
+        if ($this->insertarUsuario($arrMensaje)) {
+            $this->generarQr($arrMensaje);
+            return true;
+        }
+
+        return false;
+    }
+
+    // --- MÉTODOS AUXILIARES ---
+    private function validarDatos($datos, &$arrMensaje) {
+        $errores = [];
+
+        // Validar nombre y apellido
+        $this->Nombre = isset($datos["nombre"]) ? SanitizarEntrada::limpiarCadena($datos["nombre"]) : "";
+        $this->Apellido = isset($datos["apellido"]) ? SanitizarEntrada::limpiarCadena($datos["apellido"]) : "";
+
+        // Validar email
+        if (isset($datos["email"])) {
+            $correo = SanitizarEntrada::limpiarCadena($datos["email"]);
+            if (!filter_var($correo, FILTER_VALIDATE_EMAIL)) {
+                $errores[] = "El formato del correo no es válido.";
+            } else {
+                $this->Correo = $correo;
+                $this->Usuario = $correo;
+            }
+        } else {
+            $errores[] = "No se recibió el correo electrónico.";
+        }
+
+        // Validar contraseñas
+        if (empty($datos["clave"]) || empty($datos["confirmar_clave"])) {
+            $errores[] = "Debe ingresar y confirmar la contraseña.";
+        } elseif ($datos["clave"] !== $datos["confirmar_clave"]) {
+            $errores[] = "Las contraseñas no coinciden.";
+        } else {
+            $this->Contrasena = SanitizarEntrada::limpiarCadena($datos["clave"]);
+        }
+
+        if (!empty($errores)) {
+            $arrMensaje['error'] = implode("<br>", $errores);
+            return false;
+        }
+
+        return true;
+    }
+
+    private function existeCorreo($correo) {
+        $sql = "SELECT COUNT(*) FROM {$this->tabla} WHERE Correo = :correo";
+        $stmt = $this->pdo->prepare($sql);
+        $stmt->bindParam(":correo", $correo);
+        $stmt->execute();
+        return $stmt->fetchColumn() > 0;
+    }
+
+    private function generarHash() {
+        $options = ['cost' => 13];
+        $this->HashGenerado = password_hash($this->Contrasena, PASSWORD_BCRYPT, $options);
+    }
+
+    private function generarSecret2FA() {
+        $g = new GoogleAuthenticator();
+        $this->Secret2FA = $g->generateSecret();
+    }
+
+    private function insertarUsuario(&$arrMensaje) {
         try {
             $sql = "INSERT INTO {$this->tabla} 
-                    (Nombre, Apellido, Usuario, Correo, HashMagic, secret_2fa, FechaSistema) 
+                    (Nombre, Apellido, Usuario, Correo, HashMagic, secret_2fa, FechaSistema)
                     VALUES (:Nombre, :Apellido, :Usuario, :Correo, :HashMagic, :secret_2fa, :FechaSistema)";
-
             $stmt = $this->pdo->prepare($sql);
+
             $stmt->bindParam(":Nombre", $this->Nombre);
             $stmt->bindParam(":Apellido", $this->Apellido);
             $stmt->bindParam(":Usuario", $this->Usuario);
             $stmt->bindParam(":Correo", $this->Correo);
-            $stmt->bindParam(":HashMagic", $this->hashGenerado);
-            $stmt->bindParam(":secret_2fa", $this->secret_2fa);
+            $stmt->bindParam(":HashMagic", $this->HashGenerado);
+            $stmt->bindParam(":secret_2fa", $this->Secret2FA);
             $stmt->bindParam(":FechaSistema", $this->FechaSistema);
-            $stmt->execute();
 
-            $this->id = $this->pdo->lastInsertId();
-
-            // Generar URL QR para Google Authenticator
-            $nombreApp = "CompanyInfo";
-            $qrCodeUrl = GoogleQrUrl::generate(
-                $this->Correo,       // usuario
-                $this->secret_2fa,   // secret
-                $nombreApp           // nombre de la app
-            );
-
-            $arrMensaje["success"] = true;
-            $arrMensaje["qr"] = $qrCodeUrl;
-            $arrMensaje["secret"] = $this->secret_2fa;
-            return true;
-
+            return $stmt->execute();
         } catch (PDOException $e) {
-            $arrMensaje["error"] = "Error al registrar usuario: " . $e->getMessage();
+            $arrMensaje['error'] = "Error al registrar usuario: " . $e->getMessage();
             return false;
         }
+    }
+
+    private function generarQr(&$arrMensaje) {
+        $nombreApp = "CompanyInfo";
+        $qrCodeUrl = GoogleQrUrl::generate($this->Correo, $this->Secret2FA, $nombreApp);
+
+        $arrMensaje['success'] = true;
+        $arrMensaje['qr'] = $qrCodeUrl;
+        $arrMensaje['secret'] = $this->Secret2FA;
     }
 }
 ?>
